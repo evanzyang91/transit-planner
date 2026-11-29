@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useAIAnnotations, type AIAnnotation } from "../AIAnnotationsContext";
 import type { ChatMessage } from "~/lib/map-assistant-history";
 import { AssistantMessageRow, UserMessageRow } from "./MessageRows";
@@ -53,6 +53,17 @@ export function MessageList({
   useEffect(() => {
     stickToBottomRef.current = true;
   }, [lastUserMessageId]);
+
+  // Opening the card (or a saved chat loading in) starts at the latest message.
+  // Instant and before the first paint, so the user never sees the list sit at
+  // the top and then glide down. Empty deps = runs once, when the list mounts.
+  // 📖 Learn: useLayoutEffect vs useEffect — a layout effect runs after React
+  // updates the DOM but BEFORE the browser paints; a normal effect runs after.
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight; // plain assignment = no animation
+  }, []);
 
   useEffect(() => {
     if (!stickToBottomRef.current) return;
