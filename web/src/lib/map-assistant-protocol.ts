@@ -190,6 +190,21 @@ export interface MapUiSnapshot {
   } | null;
   prefs?: { dark?: boolean; imperial?: boolean };
   signedIn?: boolean;
+  /**
+   * Hidden features this browser has switched on (localStorage flags, see
+   * useMoreCitiesFlag). Absent = all off — the normal case. The server only
+   * adds the matching tools and prompt text when a flag is true here.
+   */
+  features?: { moreCities?: boolean };
+}
+
+/**
+ * True when the "more cities" feature is on for this request. One
+ * helper so the route, the prompt and the tool resolver all read the flag
+ * the same way (strictly `true`; anything else counts as off).
+ */
+export function hasMoreCities(ui: MapUiSnapshot | null | undefined): boolean {
+  return ui?.features?.moreCities === true;
 }
 
 // ── Things the browser acts on (tool_call event names) ───────────────────────
@@ -208,6 +223,7 @@ export const APP_ACTION_NAMES = [
   "open_panel", // view only
   "show_simulation", // displays server-computed simulation results in the Simulate panel
   "propose_line", // draft preview + confirm card (mutating → confirm)
+  "jump_to_city", // view only: camera flies to a server-geocoded city ("more cities" flag)
 ] as const;
 export type AppActionName = (typeof APP_ACTION_NAMES)[number];
 
@@ -254,7 +270,18 @@ export type AppAction =
   | { name: "open_panel"; args: { panel: PanelId } }
   /** `result` is exactly what POST /api/simulation returns (SimulationPanel's SimulationResult). */
   | { name: "show_simulation"; args: { result: unknown } }
-  | { name: "propose_line"; args: DraftLine };
+  | { name: "propose_line"; args: DraftLine }
+  /** The server looked the city up by name (Mapbox), so center/bbox are geocoded, never model-made. */
+  | { name: "jump_to_city"; args: JumpToCityArgs };
+
+export interface JumpToCityArgs {
+  /** Full label, e.g. "Montréal, Quebec, Canada". */
+  name: string;
+  /** [longitude, latitude] */
+  center: [number, number];
+  /** [west, south, east, north], when Mapbox has one. */
+  bbox?: [number, number, number, number];
+}
 
 export function isAnnotationToolName(name: unknown): name is AnnotationToolName {
   return typeof name === "string" && (ANNOTATION_TOOL_NAMES as readonly string[]).includes(name);
@@ -354,6 +381,19 @@ export function parseAppAction(name: string, args: Record<string, unknown>): App
       }
       return { name, args: args as unknown as DraftLine };
     }
+    case "jump_to_city": {
+      if (typeof args.name !== "string" || !isLngLat(args.center)) return null;
+      const [lng, lat] = args.center;
+      if (Math.abs(lng) > 180 || Math.abs(lat) > 90) return null;
+      const bbox =
+        Array.isArray(args.bbox) && args.bbox.length === 4 && args.bbox.every((n) => typeof n === "number" && Number.isFinite(n))
+          ? (args.bbox as [number, number, number, number])
+          : undefined;
+      // Only add the key when there is a bbox, so the parsed args equal what the server sent.
+      return bbox
+        ? { name, args: { name: args.name, center: [lng, lat], bbox } }
+        : { name, args: { name: args.name, center: [lng, lat] } };
+    }
     default:
       return null;
   }
@@ -381,6 +421,7 @@ const TOOL_LABELS: Record<string, string> = {
   open_panel: "Opening a panel",
   run_simulation: "Running the commuter simulation",
   propose_line: "Drafting a new line",
+  jump_to_city: "Flying to a city",
 };
 
 export function toolLabel(toolName: string): string {

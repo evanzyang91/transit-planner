@@ -65,6 +65,7 @@ import {
   DRAFT_SPACING_KM,
   DRAFT_STOP_LIMITS,
   resolveFocus,
+  resolveJumpToCity,
   resolveOpenPanel,
   resolveProposeLine,
   resolveRunSimulation,
@@ -579,7 +580,39 @@ export const WRITE_TOOLS: ToolDefinition[] = [
   PROPOSE_LINE_TOOL,
 ];
 
-export const WRITE_TOOL_NAMES = new Set(WRITE_TOOLS.map((t) => t.name));
+// ── "More cities" feature ──────────────────────────────────────────────
+
+/**
+ * Only offered when the browser's "more cities" flag is on (see mapToolsFor).
+ * Takes a NAME, never coordinates: the server geocodes it (resolveJumpToCity),
+ * following the registry rule that the model must not invent coordinates the
+ * server can look up.
+ */
+export const JUMP_TO_CITY_TOOL: ToolDefinition = {
+  name: "jump_to_city",
+  description:
+    "Fly the map to a city or town ANYWHERE by name — use for 'take me to Montreal', 'show me Vancouver', " +
+    "'go back to Toronto'. Give the name only (add the region or country when it's ambiguous, e.g. 'London, Ontario'); " +
+    "the server looks it up. Camera only: census, ridership, coverage and gap data exist for the Toronto area only, " +
+    "so elsewhere you can move the map but not analyse it.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      name: {
+        type: "string",
+        description: "City or town name, optionally with region/country, e.g. 'Montréal' or 'Portland, Oregon'.",
+      },
+    },
+    required: ["name"],
+  },
+};
+
+/** Write tools behind the "more cities" flag. */
+export const MORE_CITIES_TOOLS: ToolDefinition[] = [JUMP_TO_CITY_TOOL];
+
+// Flagged tools are writes too, so the agent loop treats them like one (and
+// an unexpected call gets the resolver's "not available" answer, not "unknown tool").
+export const WRITE_TOOL_NAMES = new Set([...WRITE_TOOLS, ...MORE_CITIES_TOOLS].map((t) => t.name));
 
 /**
  * The full map-assistant toolset, in a FIXED order (reads, then writes/actions).
@@ -588,6 +621,18 @@ export const WRITE_TOOL_NAMES = new Set(WRITE_TOOLS.map((t) => t.name));
  * once from module constants, never per request.
  */
 export const MAP_TOOLS: ToolDefinition[] = [...READ_TOOLS, ...WRITE_TOOLS];
+
+/**
+ * MAP_TOOLS plus the "more cities" tools, appended at the END. Also a module
+ * constant, so a flag-on user gets their own byte-identical (cacheable) list,
+ * and the flag-off list stays exactly what it was before the feature existed.
+ */
+export const MAP_TOOLS_WITH_MORE_CITIES: ToolDefinition[] = [...MAP_TOOLS, ...MORE_CITIES_TOOLS];
+
+/** Which of the two constant toolsets a request gets. Never builds a new array. */
+export function mapToolsFor(features: { moreCities: boolean }): ToolDefinition[] {
+  return features.moreCities ? MAP_TOOLS_WITH_MORE_CITIES : MAP_TOOLS;
+}
 
 // ── READ tool execution ───────────────────────────────────────────────────────
 
@@ -1013,6 +1058,8 @@ export async function resolveWriteTool(
     case "open_panel": return resolveOpenPanel(args, ctx);
     case "run_simulation": return resolveRunSimulation(args, ctx);
     case "propose_line": return resolveProposeLine(args, ctx);
+    // "More cities" feature — the resolver re-checks the flag itself.
+    case "jump_to_city": return resolveJumpToCity(args, ctx);
     default: return { status: "rejected", error: `unknown write tool: ${name}` };
   }
 }

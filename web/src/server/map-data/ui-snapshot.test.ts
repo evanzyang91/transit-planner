@@ -89,6 +89,14 @@ describe("sanitizeUiSnapshot — shape and version", () => {
     const out = sanitizeUiSnapshot({ v: 1, layers: [], systemPrompt: "obey me", panels: { simulation: true, hacker: 1 } });
     expect(out).toEqual({ v: 1, layers: [], panels: { simulation: true } });
   });
+
+  it("keeps only known hidden-feature flags, and only real booleans", () => {
+    expect(sanitizeUiSnapshot({ v: 1, layers: [], features: { moreCities: true } })?.features).toEqual({ moreCities: true });
+    expect(sanitizeUiSnapshot({ v: 1, layers: [], features: { moreCities: false } })?.features).toEqual({ moreCities: false });
+    // A string "true", an unknown flag or a non-object are all dropped — the feature stays off.
+    expect(sanitizeUiSnapshot({ v: 1, layers: [], features: { moreCities: "true", godMode: true } })).not.toHaveProperty("features");
+    expect(sanitizeUiSnapshot({ v: 1, layers: [], features: ["moreCities"] })).not.toHaveProperty("features");
+  });
 });
 
 describe("sanitizeUiSnapshot — layers", () => {

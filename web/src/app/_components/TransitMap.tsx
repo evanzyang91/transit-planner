@@ -69,6 +69,9 @@ import { useHeatmap } from "./map/hooks/useHeatmap";
 import { useLiveVehicles } from "./map/hooks/useLiveVehicles";
 import { useTransitDesert } from "./map/hooks/useTransitDesert";
 import { useIsochrone } from "./map/hooks/useIsochrone";
+// "More cities" feature: on by default; localStorage t_moreCities = "0" turns it off (see the hook).
+import { useMoreCitiesFlag } from "./map/hooks/useMoreCitiesFlag";
+import { CitySearch, flyMapToCity } from "./map/CitySearch";
 import { identifyAnalyticsUser, registerAnalyticsSuperProps, trackEvent } from "~/lib/analytics";
 import { costBn, costModeFor, formatCostBn } from "~/lib/cost-model";
 
@@ -416,6 +419,7 @@ export function TransitMap() {
   const { vehiclesUpdatedAt, showLiveVehicles, setShowLiveVehicles } = useLiveVehicles(mapRef, mapLoaded);
   const { showTransitDesert, setShowTransitDesert, isComputing: desertComputing } = useTransitDesert(mapRef, mapLoaded, popRawData, routes);
   const { handleIsochroneOriginPicking, isoMode, setIsoMode, pickingIsochroneOrigin, setIsochroneMinutes, setIsochroneOrigin, isochroneOrigin, isochroneMinutes, setPickingIsochroneOrigin} = useIsochrone(mapRef, mapLoaded, TOKEN);
+  const moreCitiesEnabled = useMoreCitiesFlag();
 
   // Walking-catchment radius: 800m for subway/LRT (10-min walk), 500m for streetcar/bus (6-min walk)
   const stationPopulations = useMemo(() => {
@@ -4276,6 +4280,13 @@ function getAnalyticsContext(routeList: Route[] = routesRef.current) {
       case "propose_line":
         showDraftLineFromAssistant(action.args);
         break;
+      case "jump_to_city": {
+        // View only. The server already checked the flag and geocoded the city;
+        // checking the flag here too means a stray event can't move the camera.
+        const map = mapRef.current;
+        if (moreCitiesEnabled && map && mapLoaded) flyMapToCity(map, action.args);
+        break;
+      }
     }
   }
 
@@ -4397,6 +4408,7 @@ function getAnalyticsContext(routeList: Route[] = routesRef.current) {
       darkMode,
       imperial,
       signedIn: Boolean(authUser),
+      moreCities: moreCitiesEnabled,
     };
   }
 
@@ -5411,6 +5423,17 @@ function getAnalyticsContext(routeList: Route[] = routesRef.current) {
         className="pointer-events-none absolute bottom-6 flex flex-col gap-1 transition-[right] duration-300 ease-in-out"
         style={{ right: selectedRoute || showGeneratedPanel ? "354px" : "24px" }}
       >
+        {/* Jump to a city — "more cities" feature (see useMoreCitiesFlag). Lives
+            here, not in the crowded top bar, and moves aside with the Route panel. */}
+        {moreCitiesEnabled && (
+          <CitySearch
+            token={TOKEN}
+            onPick={(place) => {
+              const map = mapRef.current;
+              if (map) flyMapToCity(map, place);
+            }}
+          />
+        )}
         {/* Bird's eye toggle */}
         <button
           onClick={() => {

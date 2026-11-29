@@ -24,6 +24,7 @@ import "server-only";
 
 import type { MapUiSnapshot } from "~/lib/map-assistant-protocol";
 import { buildCoreKnowledge } from "~/lib/project-knowledge";
+import { TORONTO_BBOX, inBBox } from "./geo";
 import { routeDisplayName, type LiveNetwork, type NetRoute } from "./network";
 import { renderUiSnapshot } from "./ui-snapshot";
 
@@ -84,12 +85,36 @@ Caption: "Shaded **Leaside** — 14,200 people more than 1.6 km from any stop �
 User: "What is the heatmap I can see?" (snapshot: Population Density ON)
 Answer: "That's **Population Density**: where people live, from 2021 census blocks, log-scaled — green is sparse, red is dense. It shows nothing about transit; switch on Transit deserts to see dense areas far from good service."`;
 
+/**
+ * Extra rules for the "more cities" feature. Only users with the flag
+ * on get them (together with the jump_to_city tool), so everyone else's prompt
+ * is exactly what it was before the feature existed.
+ */
+const MORE_CITIES_RULES = `MORE CITIES (preview feature, switched on for this user):
+- jump_to_city flies the map to any city or town by NAME ("take me to Montreal", "show me Vancouver"; "go back" → 'Toronto'). Give the name only — the server looks it up; add the region or country when a name is shared ("London, Ontario"). It only moves the camera: write your one-sentence caption in the same message.
+- DATA COVERAGE: census population, ridership estimates, coverage share, gap and best-served rankings, neighbourhoods and districts, the TTC/GO network and the commuter simulation cover the Toronto area ONLY (longitude -79.75 to -79.05, latitude 43.55 to 43.95). fly_to, drop_pin, draw_corridor, show_isochrone and propose_line only accept points in that area.
+- Outside the Toronto area you can move the map, but say plainly that analysis for that city isn't available yet. Don't run the measuring tools there and never estimate its population, ridership or coverage from memory. Offer to go back to Toronto.
+- The user can also search for a city themselves with the globe button above the zoom buttons, bottom right ("Jump to a city").`;
+
+const APP_KNOWLEDGE = `=== APP KNOWLEDGE (Transit Planner as it works today) ===
+
+${buildCoreKnowledge()}`;
+
 /** Built once at module load — the same string object on every request. */
 const STATIC_PROMPT = `${RULES}
 
-=== APP KNOWLEDGE (Transit Planner as it works today) ===
+${APP_KNOWLEDGE}`;
 
-${buildCoreKnowledge()}`;
+/**
+ * The flag-on variant, also built once: two fixed strings means each one is
+ * still byte-identical across requests, so prompt caching keeps working for
+ * both groups of users.
+ */
+const STATIC_PROMPT_WITH_MORE_CITIES = `${RULES}
+
+${MORE_CITIES_RULES}
+
+${APP_KNOWLEDGE}`;
 
 // ── Dynamic part ──────────────────────────────────────────────────────────────
 
@@ -153,6 +178,20 @@ ${routeList}`;
 }
 
 /**
+ * "More cities" only: a one-line reminder when the camera is centred outside
+ * the area the data covers (the user searched for, or panned to, another
+ * city), or null when it is inside / unknown.
+ */
+function outsideTorontoNote(ui: MapUiSnapshot | null | undefined): string | null {
+  const center = ui?.viewport?.center;
+  if (!center || inBBox(center[0], center[1], TORONTO_BBOX)) return null;
+  return (
+    "NOTE: the map is centred OUTSIDE the Toronto area. Census, ridership, coverage and gap data don't cover this view — " +
+    "if asked about this place, say its analysis isn't available yet (jump_to_city 'Toronto' goes back)."
+  );
+}
+
+/**
  * Build the map assistant's prompt for one request.
  *
  * `staticPrompt` is identical for every call (cache it); `dynamicContext`
@@ -166,10 +205,13 @@ export function buildMapAssistantPrompt(params: {
   ui?: MapUiSnapshot | null;
   /** Defaults to now. A string is used as-is (handy for tests and benchmarks). */
   today?: Date | string;
+  /** "More cities" flag (hasMoreCities). Must match the toolset the request uses (mapToolsFor). */
+  moreCities?: boolean;
 }): { staticPrompt: string; dynamicContext: string } {
   const today = formatToday(params.today ?? new Date());
+  const moreCities = params.moreCities === true;
 
-  const dynamicContext = `=== REQUEST CONTEXT (changes every message — for your reasoning; don't recite it) ===
+  let dynamicContext = `=== REQUEST CONTEXT (changes every message — for your reasoning; don't recite it) ===
 Today: ${today}.
 
 ${buildPlanContext(params.network, params.coverage)}
@@ -177,5 +219,10 @@ ${buildPlanContext(params.network, params.coverage)}
 WHAT THE USER CURRENTLY SEES:
 ${renderUiSnapshot(params.ui ?? null)}`;
 
-  return { staticPrompt: STATIC_PROMPT, dynamicContext };
+  if (moreCities) {
+    const note = outsideTorontoNote(params.ui);
+    if (note) dynamicContext += `\n${note}`;
+  }
+
+  return { staticPrompt: moreCities ? STATIC_PROMPT_WITH_MORE_CITIES : STATIC_PROMPT, dynamicContext };
 }

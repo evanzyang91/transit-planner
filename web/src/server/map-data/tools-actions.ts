@@ -22,10 +22,12 @@ import "server-only";
 
 import { haversineKm } from "~/app/map/geo-utils";
 import { BUS_ROUTES } from "~/app/map/transit-data";
+import { CITY_SEARCH_LIMITS, searchCities, type CityPlace } from "~/lib/city-geocoding";
 import {
   LINE_TYPES,
   PANEL_IDS,
   TOGGLEABLE_LAYER_IDS,
+  hasMoreCities,
   type DraftLine,
   type LineType,
   type PanelId,
@@ -743,5 +745,83 @@ export async function resolveProposeLine(args: Record<string, unknown>, ctx: Too
         : { populationNote: "census data unavailable — population not measured; don't estimate it" }),
       costMethod: "route-metrics capital estimate: km × per-km cost + stations × per-station cost",
     },
+  };
+}
+
+// ── jump_to_city ("more cities" feature) ───────────────────────────────
+
+/** How long the server waits for Mapbox before giving up on a city lookup. */
+const CITY_LOOKUP_TIMEOUT_MS = 5000;
+/** The best match plus a couple of namesakes ("London" → London UK, London Ontario…). */
+const CITY_LOOKUP_RESULTS = 3;
+
+/**
+ * Fly the camera to a city the model names. The model gives a NAME only; the
+ * server geocodes it (Mapbox), so the coordinates are never model-made — the
+ * same grounding rule as show_area citing ids instead of drawing polygons.
+ *
+ * Deliberately NOT checked against TORONTO_BBOX (going to another city is the
+ * whole point). Every other coordinate tool keeps its Toronto check, because
+ * the census/ridership data behind them only exists for Toronto; the note
+ * back to the model says so when the city is outside that area.
+ */
+export async function resolveJumpToCity(args: Record<string, unknown>, ctx: ToolContext): Promise<WriteResolution> {
+  // Gate 1 is the tool list: route.ts only offers jump_to_city when the flag is
+  // on. Gate 2 is here, because an old conversation or a hand-made request can
+  // still name the tool when the flag is off.
+  if (!hasMoreCities(ctx.ui)) {
+    return reject(
+      "jump_to_city is not available — this app only covers Toronto. Tell the user the map can't go to other cities yet.",
+    );
+  }
+
+  const name = cleanText(args.name, CITY_SEARCH_LIMITS.maxQueryChars);
+  if (name.length < CITY_SEARCH_LIMITS.minQueryChars) {
+    return reject("jump_to_city needs the city's name, e.g. 'Montréal' or 'Portland, Oregon'.");
+  }
+
+  const token = process.env.NEXT_PUBLIC_MAPBOX_TOKEN;
+  if (!token) {
+    return reject("City lookup isn't configured on this server (no Mapbox token). Tell the user it's unavailable right now.");
+  }
+
+  // 📖 Learn: AbortSignal.timeout(ms) aborts on its own after `ms`;
+  // AbortSignal.any([...]) aborts as soon as ANY of its inputs does — here the
+  // timeout, or the user pressing Stop (ctx.signal).
+  const timeout = AbortSignal.timeout(CITY_LOOKUP_TIMEOUT_MS);
+  const signal = ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout;
+
+  let places: CityPlace[];
+  try {
+    // autocomplete: false — the model sends a whole name, so match whole words.
+    places = await searchCities(name, { token, autocomplete: false, limit: CITY_LOOKUP_RESULTS, signal });
+  } catch (e) {
+    if (ctx.signal?.aborted) return reject("The city lookup was cancelled because the request ended.");
+    console.warn("[map-data/tools-actions] jump_to_city lookup failed:", e);
+    return reject(`Couldn't look up "${name}" right now (the place search didn't answer). Tell the user to try again in a moment.`);
+  }
+
+  const best = places[0];
+  if (!best) {
+    return reject(`No city or town matches "${name}". Check the spelling, or add the region or country (e.g. "London, Ontario").`);
+  }
+
+  const insideToronto = inBBox(best.center[0], best.center[1], TORONTO_BBOX);
+  const coverageNote = insideToronto
+    ? "It is inside the Toronto area, so the analysis tools work here."
+    : "It is OUTSIDE the Toronto area: census population, ridership, coverage and gap data, neighbourhoods and the " +
+      "transit network don't cover it, and pins, corridors, isochrones and draft lines only work in Toronto. Tell the " +
+      "user the map moved there but analysis for this city isn't available yet.";
+  const namesakes = places.slice(1).map((place) => place.fullName);
+  const namesakeNote =
+    namesakes.length > 0
+      ? ` Other matches: ${namesakes.join("; ")}. If the user meant one of those, call jump_to_city again with the region or country added.`
+      : "";
+
+  return {
+    status: "rendered",
+    clientName: "jump_to_city",
+    clientArgs: { name: best.fullName, center: best.center, ...(best.bbox ? { bbox: best.bbox } : {}) },
+    modelNote: `The map flew to ${best.fullName}. ${coverageNote}${namesakeNote}`,
   };
 }
