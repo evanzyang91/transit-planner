@@ -2,16 +2,15 @@ import "~/styles/globals.css";
 
 import { type Metadata } from "next";
 import { Auth0Provider } from "@auth0/nextjs-auth0/client";
+import { SITE_URL } from "~/lib/site-url";
 import MobileWarningModal from "./_components/MobileWarningModal";
-import VercelRedirectModal from "./_components/VercelRedirectModal";
 import MixpanelInit from "./_components/MixpanelInit";
 import PageViewTracker from "./_components/PageViewTracker";
 import PreviewBuildBadge from "./_components/PreviewBuildBadge";
 import TrackingIntegrations from "./_components/TrackingIntegrations";
 
-const BASE_URL =
-  process.env.NEXT_PUBLIC_BASE_URL ??
-  (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "http://localhost:3000");
+// Never VERCEL_URL: see the warning in ~/lib/site-url.ts.
+const BASE_URL = SITE_URL;
 
 export const metadata: Metadata = {
   metadataBase: new URL(BASE_URL),
@@ -102,7 +101,6 @@ export default function RootLayout({
           <MixpanelInit />
           <PageViewTracker />
           <MobileWarningModal />
-          <VercelRedirectModal />
           <PreviewBuildBadge />
           {children}
         </Auth0Provider>
