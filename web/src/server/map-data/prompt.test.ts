@@ -4,7 +4,7 @@ import type { MapUiSnapshot } from "~/lib/map-assistant-protocol";
 import { buildCoreKnowledge } from "~/lib/project-knowledge";
 import { buildNetwork } from "./network";
 import { buildMapAssistantPrompt } from "./prompt";
-import { MAP_TOOLS } from "./tools";
+import { MAP_TOOLS, MAP_TOOLS_WITH_MORE_CITIES } from "./tools";
 
 /**
  * The prompt is split so the provider can cache the big static part. The one
@@ -108,5 +108,51 @@ describe("buildMapAssistantPrompt — dynamic part", () => {
       today: new Date("2026-11-12T15:00:00Z"),
     });
     expect(dynamicContext).toContain("Today: Thursday 2026-11-12.");
+  });
+});
+
+describe("buildMapAssistantPrompt — hidden 'more cities' feature", () => {
+  /** The camera centred on Montréal, far outside the Toronto data area. */
+  const MONTREAL_UI: MapUiSnapshot = {
+    v: 1,
+    layers: [],
+    viewport: { center: [-73.5674, 45.5019], zoom: 10.5, bounds: [-73.9, 45.4, -73.2, 45.7] },
+    features: { moreCities: true },
+  };
+
+  it("flag off: the static prompt is unchanged and never mentions jump_to_city", () => {
+    const off = buildMapAssistantPrompt({ network: NETWORK_B, coverage: null });
+    const explicitlyOff = buildMapAssistantPrompt({ network: NETWORK_A, coverage: null, ui: UI, moreCities: false });
+    expect(off.staticPrompt).toBe(explicitlyOff.staticPrompt);
+    expect(off.staticPrompt).not.toContain("jump_to_city");
+    expect(off.staticPrompt).not.toContain("MORE CITIES");
+  });
+
+  it("flag on: a different static prompt that is still byte-identical across requests", () => {
+    const a = buildMapAssistantPrompt({ network: NETWORK_A, coverage: null, ui: UI, moreCities: true });
+    const b = buildMapAssistantPrompt({ network: NETWORK_B, coverage: null, ui: MONTREAL_UI, moreCities: true });
+    expect(a.staticPrompt).toBe(b.staticPrompt);
+    expect(a.staticPrompt).not.toBe(buildMapAssistantPrompt({ network: NETWORK_A, coverage: null }).staticPrompt);
+    expect(a.staticPrompt).toContain(buildCoreKnowledge());
+  });
+
+  it("flag on: tells the model when to use every tool it is given, and that the data is Toronto-only", () => {
+    const { staticPrompt } = buildMapAssistantPrompt({ network: NETWORK_B, coverage: null, moreCities: true });
+    for (const tool of MAP_TOOLS_WITH_MORE_CITIES) expect(staticPrompt, tool.name).toContain(tool.name);
+    expect(staticPrompt).toContain("cover the Toronto area ONLY");
+    expect(staticPrompt).toContain("analysis for that city isn't available yet");
+    expect(staticPrompt).toContain("never estimate its population, ridership or coverage from memory");
+  });
+
+  it("flag on + camera outside Toronto: the request context says the data doesn't cover the view", () => {
+    const outside = buildMapAssistantPrompt({ network: NETWORK_A, coverage: null, ui: MONTREAL_UI, moreCities: true });
+    expect(outside.dynamicContext).toContain("centred OUTSIDE the Toronto area");
+    const inside = buildMapAssistantPrompt({ network: NETWORK_A, coverage: null, ui: UI, moreCities: true });
+    expect(inside.dynamicContext).not.toContain("OUTSIDE");
+  });
+
+  it("flag off + camera outside Toronto: no note (the prompt stays exactly as before)", () => {
+    const { dynamicContext } = buildMapAssistantPrompt({ network: NETWORK_A, coverage: null, ui: MONTREAL_UI });
+    expect(dynamicContext).not.toContain("OUTSIDE");
   });
 });

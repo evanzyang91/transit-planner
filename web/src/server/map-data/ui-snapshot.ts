@@ -281,6 +281,17 @@ function sanitizePrefs(raw: unknown): MapUiSnapshot["prefs"] {
 }
 
 /**
+ * Hidden-feature flags. Allow-listed key by key: an unknown flag name is
+ * dropped, so the browser can't switch on something the server doesn't know.
+ */
+function sanitizeFeatures(raw: unknown): MapUiSnapshot["features"] {
+  const o = asObject(raw);
+  if (!o) return undefined;
+  const features = compact({ moreCities: cleanBool(o.moreCities) });
+  return Object.keys(features).length > 0 ? features : undefined;
+}
+
+/**
  * Validate an untrusted snapshot from the request body.
  * Returns null when it is missing, not an object, or a different version
  * (so the prompt says "UI state unknown" instead of trusting a shape it
@@ -303,6 +314,7 @@ export function sanitizeUiSnapshot(raw: unknown): MapUiSnapshot | null {
     simulation: sanitizeSimulation(o.simulation),
     prefs: sanitizePrefs(o.prefs),
     signedIn: cleanBool(o.signedIn),
+    features: sanitizeFeatures(o.features),
   });
 }
 

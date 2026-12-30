@@ -83,6 +83,9 @@ export interface MapUiStateInput {
   darkMode: boolean;
   imperial: boolean;
   signedIn: boolean;
+
+  /** "More cities" flag (useMoreCitiesFlag). Optional: absent = off. */
+  moreCities?: boolean;
 }
 
 // ── Caps (keep the snapshot a few hundred bytes, not kilobytes) ──────────────
@@ -138,6 +141,8 @@ export function buildMapUiSnapshot(input: MapUiStateInput): MapUiSnapshot {
   snapshot.simulation = summarizeSimulation(input.simResults);
   snapshot.prefs = { dark: input.darkMode, imperial: input.imperial };
   snapshot.signedIn = input.signedIn;
+  // Only sent when ON, so a normal user's snapshot is exactly what it was before.
+  if (input.moreCities === true) snapshot.features = { moreCities: true };
   return snapshot;
 }
 

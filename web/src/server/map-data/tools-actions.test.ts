@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { haversineKm } from "~/app/map/geo-utils";
 import {
@@ -63,7 +63,16 @@ vi.mock("../simulation-api", () => ({
 }));
 
 // Imported after the mocks so the tools bind the stubbed modules.
-const { ArtifactStore, MAP_TOOLS, READ_TOOL_NAMES, WRITE_TOOL_NAMES, resolveWriteTool, runReadTool } = await import("./tools");
+const {
+  ArtifactStore,
+  MAP_TOOLS,
+  MAP_TOOLS_WITH_MORE_CITIES,
+  READ_TOOL_NAMES,
+  WRITE_TOOL_NAMES,
+  mapToolsFor,
+  resolveWriteTool,
+  runReadTool,
+} = await import("./tools");
 const { resolveRouteQuery } = await import("./tools-actions");
 const { runSimulationForChat } = await import("../simulation-api");
 
@@ -146,14 +155,18 @@ describe("tool registry", () => {
     ]);
   });
 
+  // The checks below use the flag-on list: it is MAP_TOOLS plus the hidden
+  // "more cities" tools, so every tool either group of users can get is covered.
   it("splits every tool into exactly one of READ / WRITE", () => {
-    for (const tool of MAP_TOOLS) {
+    for (const tool of MAP_TOOLS_WITH_MORE_CITIES) {
       expect(READ_TOOL_NAMES.has(tool.name) !== WRITE_TOOL_NAMES.has(tool.name), tool.name).toBe(true);
     }
   });
 
   it("gives every tool a human progress label", () => {
-    for (const tool of MAP_TOOLS) expect(toolLabel(tool.name), tool.name).not.toBe(tool.name.replace(/_/g, " "));
+    for (const tool of MAP_TOOLS_WITH_MORE_CITIES) {
+      expect(toolLabel(tool.name), tool.name).not.toBe(tool.name.replace(/_/g, " "));
+    }
   });
 
   it("only uses JSON Schema that both Anthropic and Gemini accept", () => {
@@ -171,7 +184,7 @@ describe("tool registry", () => {
       }
       if (schema.type === "array") check(schema.items as Record<string, unknown>, `${path}[]`);
     };
-    for (const tool of MAP_TOOLS) {
+    for (const tool of MAP_TOOLS_WITH_MORE_CITIES) {
       expect(tool.inputSchema.type, tool.name).toBe("object");
       check(tool.inputSchema, tool.name);
     }
@@ -583,8 +596,209 @@ describe("propose_line", () => {
 describe("every write tool emits a client name the browser knows", () => {
   it("covers the new app actions", () => {
     const known = new Set<string>([...ANNOTATION_TOOL_NAMES, ...APP_ACTION_NAMES]);
-    for (const name of ["set_map_layers", "show_isochrone", "focus", "set_route_visibility", "open_panel", "show_simulation", "propose_line", "reset_network"]) {
+    for (const name of ["set_map_layers", "show_isochrone", "focus", "set_route_visibility", "open_panel", "show_simulation", "propose_line", "reset_network", "jump_to_city"]) {
       expect(known.has(name), name).toBe(true);
     }
+  });
+});
+
+// ── jump_to_city ("more cities" feature) ───────────────────────────────
+
+/**
+ * Mapbox is replaced by a stubbed global fetch that returns trimmed copies of
+ * real Geocoding v5 answers — so these tests check what the SERVER does with
+ * a name (flag check, lookup, what it sends the browser and tells the model),
+ * never the network.
+ */
+
+const FLAG_ON_UI: MapUiSnapshot = { v: 1, layers: [], features: { moreCities: true } };
+
+const MONTREAL_FEATURE = {
+  id: "place.montreal",
+  text: "Montréal",
+  place_name: "Montréal, Quebec, Canada",
+  center: [-73.5674, 45.5019],
+  bbox: [-73.9742, 45.41, -73.4743, 45.7048],
+};
+const TORONTO_FEATURE = {
+  id: "place.toronto",
+  text: "Toronto",
+  place_name: "Toronto, Ontario, Canada",
+  center: [-79.3839, 43.6535],
+  bbox: [-79.6393, 43.5811, -79.1152, 43.8554],
+};
+const LONDON_UK_FEATURE = {
+  id: "place.london-uk",
+  text: "London",
+  place_name: "London, Greater London, United Kingdom",
+  center: [-0.1276, 51.5072],
+  bbox: [-0.5104, 51.2868, 0.334, 51.6919],
+};
+const LONDON_ON_FEATURE = {
+  id: "place.london-on",
+  text: "London",
+  place_name: "London, Ontario, Canada",
+  center: [-81.2453, 42.9849], // no bbox on purpose
+};
+
+/** Replace fetch with a fake Mapbox that answers `features` (or fails). Returns the mock to inspect calls. */
+function stubMapbox(answer: unknown[] | Error | { status: number }) {
+  // searchCities always calls fetch with a string URL.
+  const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+    if (init?.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+    if (answer instanceof Error) throw answer;
+    if (!Array.isArray(answer)) return new Response("{}", { status: answer.status });
+    return new Response(JSON.stringify({ type: "FeatureCollection", features: answer }), { status: 200 });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return fetchMock;
+}
+
+describe("jump_to_city (hidden 'more cities' feature)", () => {
+  beforeEach(() => {
+    vi.stubEnv("NEXT_PUBLIC_MAPBOX_TOKEN", "pk.test-token");
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  describe("flag gating", () => {
+    it("flag off: the model gets exactly the old toolset, without jump_to_city", () => {
+      expect(mapToolsFor({ moreCities: false })).toBe(MAP_TOOLS);
+      expect(MAP_TOOLS.map((t) => t.name)).not.toContain("jump_to_city");
+    });
+
+    it("flag on: jump_to_city is appended last, and each list is the same array every time (prompt caching)", () => {
+      const on = mapToolsFor({ moreCities: true });
+      expect(on).toBe(mapToolsFor({ moreCities: true }));
+      expect(on.map((t) => t.name)).toEqual([...MAP_TOOLS.map((t) => t.name), "jump_to_city"]);
+    });
+
+    it("is a WRITE tool (the loop sends its result to the browser)", () => {
+      expect(WRITE_TOOL_NAMES.has("jump_to_city")).toBe(true);
+      expect(READ_TOOL_NAMES.has("jump_to_city")).toBe(false);
+    });
+
+    it("is refused when the flag is off — even if the model calls it anyway — without any lookup", async () => {
+      const fetchMock = stubMapbox([MONTREAL_FEATURE]);
+      const flagOffSnapshots: Array<MapUiSnapshot | null> = [
+        null,
+        { v: 1, layers: [] },
+        { v: 1, layers: [], features: { moreCities: false } },
+      ];
+      for (const ui of flagOffSnapshots) {
+        expect(await rejected("jump_to_city", { name: "Montréal" }, makeCtx(ui))).toContain("not available");
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("server-side city resolution", () => {
+    it("looks the NAME up on the server and sends the browser Mapbox's coordinates", async () => {
+      const fetchMock = stubMapbox([MONTREAL_FEATURE]);
+      const result = await rendered("jump_to_city", { name: "Montreal" }, makeCtx(FLAG_ON_UI));
+
+      expect(result.clientName).toBe("jump_to_city");
+      expect(result.clientArgs).toEqual({
+        name: "Montréal, Quebec, Canada",
+        center: [-73.5674, 45.5019],
+        bbox: [-73.9742, 45.41, -73.4743, 45.7048],
+      });
+      expectClientAccepts(result.clientName, result.clientArgs);
+
+      const url = new URL(fetchMock.mock.calls[0]?.[0] ?? "");
+      expect(url.pathname).toBe("/geocoding/v5/mapbox.places/Montreal.json");
+      expect(url.searchParams.get("types")).toBe("place");
+      // The model sends a whole name, so no prefix guessing.
+      expect(url.searchParams.get("autocomplete")).toBe("false");
+      expect(url.searchParams.get("access_token")).toBe("pk.test-token");
+    });
+
+    it("ignores coordinates the model makes up", async () => {
+      stubMapbox([MONTREAL_FEATURE]);
+      const result = await rendered(
+        "jump_to_city",
+        { name: "Montréal", center: [0, 0], bbox: [0, 0, 1, 1] },
+        makeCtx(FLAG_ON_UI),
+      );
+      expect(result.clientArgs.center).toEqual([-73.5674, 45.5019]);
+      expect(result.clientArgs.bbox).toEqual([-73.9742, 45.41, -73.4743, 45.7048]);
+    });
+
+    it("tells the model that analysis isn't available outside the Toronto area", async () => {
+      stubMapbox([MONTREAL_FEATURE]);
+      const { modelNote } = await rendered("jump_to_city", { name: "Montréal" }, makeCtx(FLAG_ON_UI));
+      expect(modelNote).toContain("flew to Montréal, Quebec, Canada");
+      expect(modelNote).toContain("OUTSIDE the Toronto area");
+      expect(modelNote).toContain("isn't available yet");
+    });
+
+    it("works for Toronto too, and says the tools work there", async () => {
+      stubMapbox([TORONTO_FEATURE]);
+      const { modelNote } = await rendered("jump_to_city", { name: "Toronto" }, makeCtx(FLAG_ON_UI));
+      expect(modelNote).toContain("inside the Toronto area");
+      expect(modelNote).not.toContain("OUTSIDE");
+    });
+
+    it("leaves the Toronto check on the coordinate tools: fly_to still can't leave Toronto", async () => {
+      const error = await rejected("fly_to", { bbox: MONTREAL_FEATURE.bbox }, makeCtx(FLAG_ON_UI));
+      expect(error).toContain("outside the Toronto area");
+    });
+
+    it("names the other matches, so the model can correct an ambiguous name", async () => {
+      stubMapbox([LONDON_UK_FEATURE, LONDON_ON_FEATURE]);
+      const result = await rendered("jump_to_city", { name: "London" }, makeCtx(FLAG_ON_UI));
+      expect(result.clientArgs.name).toBe("London, Greater London, United Kingdom");
+      expect(result.modelNote).toContain("Other matches: London, Ontario, Canada");
+    });
+
+    it("leaves bbox out when Mapbox has none (the browser then centres at a fixed zoom)", async () => {
+      stubMapbox([LONDON_ON_FEATURE]);
+      const result = await rendered("jump_to_city", { name: "London, Ontario" }, makeCtx(FLAG_ON_UI));
+      expect(result.clientArgs).toEqual({ name: "London, Ontario, Canada", center: [-81.2453, 42.9849] });
+      expectClientAccepts(result.clientName, result.clientArgs);
+    });
+
+    it("rejects with a spelling hint when nothing matches", async () => {
+      stubMapbox([]);
+      const error = await rejected("jump_to_city", { name: "Atlantis" }, makeCtx(FLAG_ON_UI));
+      expect(error).toContain('No city or town matches "Atlantis"');
+      expect(error).toContain("region or country");
+    });
+
+    it("rejects (never throws) when the lookup fails", async () => {
+      stubMapbox(new TypeError("fetch failed"));
+      expect(await rejected("jump_to_city", { name: "Paris" }, makeCtx(FLAG_ON_UI))).toContain("Couldn't look up");
+      stubMapbox({ status: 500 });
+      expect(await rejected("jump_to_city", { name: "Paris" }, makeCtx(FLAG_ON_UI))).toContain("Couldn't look up");
+    });
+
+    it("says 'cancelled' when the user stopped the request", async () => {
+      stubMapbox([MONTREAL_FEATURE]);
+      const controller = new AbortController();
+      controller.abort();
+      const error = await rejected("jump_to_city", { name: "Montréal" }, makeCtx(FLAG_ON_UI, controller.signal));
+      expect(error).toContain("cancelled");
+    });
+
+    it("rejects a missing name, or a server without a Mapbox token, without a lookup", async () => {
+      const fetchMock = stubMapbox([MONTREAL_FEATURE]);
+      expect(await rejected("jump_to_city", { name: " " }, makeCtx(FLAG_ON_UI))).toContain("needs the city's name");
+      vi.stubEnv("NEXT_PUBLIC_MAPBOX_TOKEN", "");
+      expect(await rejected("jump_to_city", { name: "Montréal" }, makeCtx(FLAG_ON_UI))).toContain("no Mapbox token");
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+  });
+
+  it("the browser's parser drops malformed jump_to_city events", () => {
+    expect(parseAppAction("jump_to_city", { name: "X" })).toBeNull();
+    expect(parseAppAction("jump_to_city", { center: [1, 2] })).toBeNull();
+    expect(parseAppAction("jump_to_city", { name: "X", center: [200, 0] })).toBeNull();
+    // A broken bbox is dropped, the move itself kept.
+    expect(parseAppAction("jump_to_city", { name: "X", center: [1, 2], bbox: [1, 2] })).toEqual({
+      name: "jump_to_city",
+      args: { name: "X", center: [1, 2] },
+    });
   });
 });

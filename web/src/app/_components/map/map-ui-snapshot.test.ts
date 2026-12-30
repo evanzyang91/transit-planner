@@ -290,6 +290,13 @@ describe("buildMapUiSnapshot — viewport, selection, panels, network", () => {
     expect(snapshot.prefs).toEqual({ dark: true, imperial: true });
     expect(snapshot.signedIn).toBe(true);
   });
+
+  it("sends the hidden 'more cities' flag only when it is on", () => {
+    expect(buildMapUiSnapshot(baseInput({ moreCities: true })).features).toEqual({ moreCities: true });
+    // Off (or not reported) → no `features` key at all, so a normal user's snapshot is unchanged.
+    expect(buildMapUiSnapshot(baseInput({ moreCities: false }))).not.toHaveProperty("features");
+    expect(buildMapUiSnapshot(baseInput())).not.toHaveProperty("features");
+  });
 });
 
 describe("simulation summary", () => {

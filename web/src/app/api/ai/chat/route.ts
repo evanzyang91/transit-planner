@@ -1,7 +1,7 @@
 import { after, type NextRequest } from "next/server";
 import { startObservation, type LangfuseSpan } from "@langfuse/tracing";
 
-import type { MapChatEvent, TranscriptMessage } from "~/lib/map-assistant-protocol";
+import { hasMoreCities, type MapChatEvent, type MapUiSnapshot, type TranscriptMessage } from "~/lib/map-assistant-protocol";
 import { runMapAgentTurn, type MapStepper } from "~/server/ai-map-stream";
 import { getProvider, DEFAULT_SYSTEM_PROMPT, type ChatMessage } from "~/server/ai-provider";
 import { trackChatMessage } from "~/server/discord";
@@ -9,7 +9,7 @@ import { populationServedByNetwork } from "~/server/map-data/census";
 import { blocksOf, isPlainObject, rehydrateArtifacts, sanitizeHistory } from "~/server/map-data/history";
 import { buildNetwork } from "~/server/map-data/network";
 import { buildMapAssistantPrompt, type CoverageContext } from "~/server/map-data/prompt";
-import { ArtifactStore, MAP_TOOLS, type ToolContext } from "~/server/map-data/tools";
+import { ArtifactStore, mapToolsFor, type ToolContext } from "~/server/map-data/tools";
 import { sanitizeUiSnapshot } from "~/server/map-data/ui-snapshot";
 import { flushTracing, tracingEnabled } from "~/server/tracing";
 
@@ -33,10 +33,6 @@ const MAX_MESSAGE_CHARS = 4000;
 // Generous: the client's network alone can be ~0.5 MB with every bus route.
 // This only stops absurd bodies before JSON.parse spends time on them.
 const MAX_BODY_CHARS = 4_000_000;
-
-// Tool names a history may mention — the API rejects tool_use blocks for
-// tools that aren't in today's list.
-const MAP_TOOL_NAMES = new Set(MAP_TOOLS.map((tool) => tool.name));
 
 const SSE_HEADERS = {
   "Content-Type": "text/event-stream; charset=utf-8",
@@ -136,9 +132,21 @@ export async function POST(request: NextRequest) {
 
 function mapChatResponse(request: NextRequest, body: Record<string, unknown>, message: string): Response {
   const providerName = typeof body.provider === "string" ? body.provider : undefined;
+
+  // Read the snapshot here (not later in the turn) because it carries the
+  // hidden-feature flags, and the flags decide which tools the model gets.
+  const ui = sanitizeUiSnapshot(body.ui);
+  const moreCities = hasMoreCities(ui);
+  // One of two constant lists — the flag-off one is exactly the old MAP_TOOLS.
+  const tools = mapToolsFor({ moreCities });
+  // Tool names a history may mention — the API rejects tool_use blocks for
+  // tools that aren't in this request's list (e.g. a jump_to_city from when the
+  // flag was on), so sanitizeHistory drops those.
+  const toolNames = new Set(tools.map((tool) => tool.name));
+
   // The model is pinned on the server for this surface (the body's `model` and
   // `maxTokens` are ignored), so a client can't pick an expensive one.
-  const stepper = getProvider(providerName).createMapStepper({ tools: MAP_TOOLS });
+  const stepper = getProvider(providerName).createMapStepper({ tools });
   const benchmarkRunId =
     typeof body.benchmarkRunId === "string" && body.benchmarkRunId.length <= 200 ? body.benchmarkRunId : undefined;
 
@@ -165,7 +173,17 @@ function mapChatResponse(request: NextRequest, body: Record<string, unknown>, me
         }
       };
 
-      await runMapChatTurn({ body, message, stepper, benchmarkRunId, signal: abort.signal, send });
+      await runMapChatTurn({
+        body,
+        message,
+        stepper,
+        ui,
+        moreCities,
+        toolNames,
+        benchmarkRunId,
+        signal: abort.signal,
+        send,
+      });
 
       if (!closed) {
         closed = true;
@@ -193,11 +211,17 @@ async function runMapChatTurn(args: {
   body: Record<string, unknown>;
   message: string;
   stepper: MapStepper;
+  /** Already sanitized by mapChatResponse. */
+  ui: MapUiSnapshot | null;
+  /** "More cities" flag — picks the prompt variant to match the toolset. */
+  moreCities: boolean;
+  /** Names of the tools this request offers (for sanitizeHistory). */
+  toolNames: Set<string>;
   benchmarkRunId: string | undefined;
   signal: AbortSignal;
   send: (event: MapChatEvent) => void;
 }): Promise<void> {
-  const { body, message, stepper, benchmarkRunId, signal, send } = args;
+  const { body, message, stepper, ui, moreCities, toolNames, benchmarkRunId, signal, send } = args;
   send({ type: "start", model: stepper.model });
 
   // Langfuse trace root for one map-assistant turn. "agent" rather than a plain
@@ -222,8 +246,7 @@ async function runMapChatTurn(args: {
     prepare = root?.startObservation("prepare-context", { input: { provider: stepper.provider } });
 
     const network = buildNetwork(body.networkRoutes);
-    const ui = sanitizeUiSnapshot(body.ui);
-    const history = sanitizeHistory(body.history, MAP_TOOL_NAMES);
+    const history = sanitizeHistory(body.history, toolNames);
     const ctx: ToolContext = { network, artifacts: new ArtifactStore(), ui, signal, benchmarkRunId };
 
     // Both need the census raster; they share its (cached / in-flight) fetch.
@@ -238,7 +261,13 @@ async function runMapChatTurn(args: {
           totalPopulation: coverage.totalPopulation,
         }
       : null;
-    const system = buildMapAssistantPrompt({ network, coverage: coverageContext, ui, today: torontoIsoDate() });
+    const system = buildMapAssistantPrompt({
+      network,
+      coverage: coverageContext,
+      ui,
+      today: torontoIsoDate(),
+      moreCities,
+    });
 
     prepare
       ?.update({
